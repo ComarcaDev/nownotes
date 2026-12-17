@@ -42,6 +42,12 @@ export interface TagCount { name: string; count: number }
 export interface Counts { today: number; todayTasks: number; upcoming: number; tasks: number; notes: number; done: number; trash: number }
 export interface Filter { view: View; listId?: number | null; tag?: string | null; search?: string | null }
 export type Settings = Record<string, string>;
+/** Resultado de importar una copia JSON: elementos añadidos y los que ya existían (no se duplican). */
+export interface ImportResult {
+  imported: number;
+  skipped: number;
+}
+
 export interface Info {
   dataDir: string;
   portable: boolean;
@@ -73,7 +79,7 @@ export const api = {
   setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
   readFileBytes: (path: string) => invoke<ArrayBuffer>("read_file_bytes", { path }),
   exportData: (path: string) => invoke<void>("export_data", { path }),
-  importData: (path: string) => invoke<number>("import_data", { path }),
+  importData: (path: string) => invoke<ImportResult>("import_data", { path }),
   showMain: () => invoke<void>("show_main"),
   openQuick: () => invoke<void>("open_quick"),
   startupMinimized: () => invoke<boolean>("startup_minimized"),

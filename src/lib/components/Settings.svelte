@@ -124,7 +124,10 @@
     clearMessages();
     const path = await open({ multiple: false, filters: [{ name: "JSON", extensions: ["json"] }] });
     if (typeof path !== "string") return;
-    try { const n = await api.importData(path); message = `Importados ${n} elementos.`; } catch (e) { error = String(e); }
+    try {
+      const r = await api.importData(path);
+      message = `Importados ${r.imported} elementos.` + (r.skipped ? ` ${r.skipped} ya estaban y no se duplicaron.` : "");
+    } catch (e) { error = String(e); }
   }
 
   function backupLabel(b: BackupInfo): string {

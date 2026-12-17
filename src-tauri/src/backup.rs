@@ -1,4 +1,5 @@
-//! Copias de seguridad diarias de la base de datos (se conservan las últimas `KEEP`).
+//! Copias de seguridad de la base de datos: las diarias (se conservan las últimas `KEEP`) y las que se
+//! hacen antes de restaurar otra copia (se conservan las últimas `KEEP_SNAPSHOTS`, aparte).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,10 +9,11 @@ use serde::Serialize;
 
 /// Copias diarias que se conservan.
 pub const KEEP: usize = 7;
-/// Margen extra para las copias «antes de restaurar».
-const KEEP_WITH_SNAPSHOTS: usize = KEEP + 3;
+/// Copias «antes de restaurar» que se conservan (no ocupan el sitio de las diarias).
+pub const KEEP_SNAPSHOTS: usize = 3;
 const PREFIX: &str = "nownotes-";
 const EXT: &str = ".db";
+const SNAPSHOT_SUFFIX: &str = "-antes-de-restaurar.db";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -48,7 +50,7 @@ pub fn daily(c: &Connection, data_dir: &Path, day: &str) -> Result<Option<PathBu
         return Ok(None);
     }
     copy_to(c, &target)?;
-    prune(&d, KEEP);
+    prune(&d);
     Ok(Some(target))
 }
 
@@ -56,12 +58,12 @@ pub fn daily(c: &Connection, data_dir: &Path, day: &str) -> Result<Option<PathBu
 pub fn snapshot(c: &Connection, data_dir: &Path, stamp: &str) -> Result<PathBuf, String> {
     let d = dir(data_dir);
     fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    let target = d.join(format!("{PREFIX}{stamp}-antes-de-restaurar{EXT}"));
+    let target = d.join(format!("{PREFIX}{stamp}{SNAPSHOT_SUFFIX}"));
     if target.exists() {
         fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
     copy_to(c, &target)?;
-    prune(&d, KEEP_WITH_SNAPSHOTS);
+    prune(&d);
     Ok(target)
 }
 
@@ -95,21 +97,34 @@ pub fn list(data_dir: &Path) -> Vec<BackupInfo> {
     out
 }
 
-/// Borra las copias más antiguas dejando `keep`.
-fn prune(d: &Path, keep: usize) {
+fn is_snapshot_name(name: &str) -> bool {
+    name.ends_with(SNAPSHOT_SUFFIX)
+}
+
+/// Borra las copias más antiguas de cada grupo: deja `KEEP` diarias y `KEEP_SNAPSHOTS` «antes de restaurar».
+fn prune(d: &Path) {
     let Ok(rd) = fs::read_dir(d) else { return };
-    let mut names: Vec<String> = rd
+    let (mut snapshots, mut daily): (Vec<String>, Vec<String>) = rd
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| is_backup_name(n))
-        .collect();
-    names.sort();
-    names.reverse(); // el nombre empieza por la fecha: orden descendente = más reciente primero
-    for old in names.iter().skip(keep) {
-        if let Err(e) = fs::remove_file(d.join(old)) {
-            crate::logger::error(format!("No se pudo borrar la copia antigua {old}: {e}"));
+        .partition(|n| is_snapshot_name(n));
+    for (names, keep) in [(&mut daily, KEEP), (&mut snapshots, KEEP_SNAPSHOTS)] {
+        names.sort();
+        names.reverse(); // el nombre empieza por la fecha: orden descendente = más reciente primero
+        for old in names.iter().skip(keep) {
+            if let Err(e) = fs::remove_file(d.join(old)) {
+                crate::logger::error(format!("No se pudo borrar la copia antigua {old}: {e}"));
+            }
         }
     }
+}
+
+/// Comprueba, sin modificarla, que esta versión de la app puede restaurar la copia
+/// (rechaza las de una versión más nueva, con un esquema que no conoce).
+pub fn check_restorable(source: &Path) -> Result<(), String> {
+    let v = crate::db::schema_version_of(source)?;
+    crate::db::check_schema_supported(v)
 }
 
 /// Ruta segura de una copia a partir de su nombre (rechaza rutas manipuladas).
@@ -177,5 +192,45 @@ mod tests {
         assert!(path_of(&data, "../nownotes.db").is_err());
         assert!(path_of(&data, "otra.db").is_err());
         assert!(path_of(&data, "nownotes-2026-01-01.db").is_err()); // no existe
+    }
+
+    #[test]
+    fn snapshots_do_not_take_daily_slots() {
+        let data = tmp("snapshots");
+        let c = crate::db::open(&data.join("nownotes.db")).unwrap();
+        for d in 1..=KEEP {
+            daily(&c, &data, &format!("2026-12-{d:02}")).unwrap();
+        }
+        for i in 0..5 {
+            snapshot(&c, &data, &format!("2026-12-10-1200{i:02}")).unwrap();
+        }
+        daily(&c, &data, "2026-12-11").unwrap();
+        let names: Vec<String> = list(&data).into_iter().map(|b| b.name).collect();
+        let snaps = names.iter().filter(|n| is_snapshot_name(n)).count();
+        let dailies = names.len() - snaps;
+        assert_eq!(dailies, KEEP, "{names:?}");
+        assert_eq!(snaps, KEEP_SNAPSHOTS, "{names:?}");
+        assert!(names.contains(&"nownotes-2026-12-11.db".to_string()));
+        assert!(!names.contains(&"nownotes-2026-12-01.db".to_string()));
+        assert!(names.contains(&"nownotes-2026-12-10-120004-antes-de-restaurar.db".to_string()));
+        assert!(!names.contains(&"nownotes-2026-12-10-120000-antes-de-restaurar.db".to_string()));
+    }
+
+    #[test]
+    fn rejects_backup_from_newer_version() {
+        let data = tmp("newer");
+        let c = crate::db::open(&data.join("nownotes.db")).unwrap();
+        let ok = daily(&c, &data, "2026-12-01").unwrap().unwrap();
+        assert!(check_restorable(&ok).is_ok());
+
+        let newer = dir(&data).join("nownotes-2026-12-02.db");
+        {
+            let n = rusqlite::Connection::open(&newer).unwrap();
+            n.execute_batch("CREATE TABLE t(x)").unwrap();
+            n.pragma_update(None, "user_version", crate::db::SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = check_restorable(&newer).unwrap_err();
+        assert!(err.contains("más nueva"), "{err}");
     }
 }

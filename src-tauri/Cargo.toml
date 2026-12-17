@@ -1,6 +1,6 @@
 [package]
 name = "nownotes"
-version = "2.1.2"
+version = "2.2.0"
 description = "Notas y tareas rápidas con recordatorios"
 authors = ["ComarcaDev"]
 license = "MIT"

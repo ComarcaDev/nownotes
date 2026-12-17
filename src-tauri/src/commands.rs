@@ -412,6 +412,8 @@ pub fn list_backups(state: State<AppState>) -> Vec<backup::BackupInfo> {
 #[tauri::command]
 pub fn restore_backup(app: AppHandle, state: State<AppState>, name: String) -> Res<()> {
     let source = backup::path_of(&state.data_dir, &name)?;
+    // Antes de tocar nada: una copia de una versión más nueva no se puede restaurar.
+    backup::check_restorable(&source)?;
     {
         let mut c = state.db();
         let stamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
@@ -450,10 +452,11 @@ pub fn export_data(state: State<AppState>, path: String) -> Res<()> {
 }
 
 #[tauri::command]
-pub fn import_data(app: AppHandle, state: State<AppState>, path: String) -> Res<usize> {
+pub fn import_data(app: AppHandle, state: State<AppState>, path: String) -> Res<db::ImportResult> {
     let text = std::fs::read_to_string(path).map_err(e)?;
     let data: db::ExportData =
         serde_json::from_str(&text).map_err(|err| format!("Archivo no válido: {err}"))?;
+    db::check_export_version(data.version)?;
     mutate(&app, &state, |c| db::import_all(c, &data, db::now_ms()))
 }
 

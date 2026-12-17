@@ -2,6 +2,20 @@
 
 Todos los cambios relevantes de NowNotes (antes «Apunta») se documentan aquí. El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/lang/es/).
 
+## [2.2.0] - 2026-12-17
+
+### Corregido
+- **Importar el mismo archivo dos veces ya no duplica las notas y tareas.** Los elementos que ya existen (también en la papelera) o que vienen repetidos se omiten, y el mensaje indica cuántos se importaron y cuántos ya estaban.
+- **Las copias «antes de restaurar» ya no ocupan el sitio de las diarias**: se conservan siempre las 7 copias diarias y, aparte, las 3 últimas «antes de restaurar».
+- **Datos de una versión más nueva:** NowNotes no abre ni restaura una base de datos o copia creada por una versión posterior, ni importa una exportación de un formato más nuevo. Lo explica con un mensaje claro y no modifica nada (antes podía arrancar con un esquema que no conocía).
+
+### Seguridad
+- Dependencias actualizadas: `serde_json` 1.0.157 y `url` 2.5.9 (avisos RUSTSEC-2026-0649, -0650, -0659 y -0592) y, solo para desarrollo, `vitest` 4.1.12 (avisos de `tinypool` y `@vitest/mocker`).
+
+### Interno
+- La Release se compila y publica en GitHub Actions al subir la etiqueta de la versión (`release.yml`), con `SHA256SUMS.txt`.
+- CI: acciones actualizadas y las ejecuciones de `main` ya no se cancelan.
+
 ## [2.1.2] - 2026-11-19
 
 ### Cambiado
@@ -134,6 +148,7 @@ Primera versión estable.
 ### Distribución
 - Instalador NSIS para el usuario actual (sin permisos de administrador) y versión portable en .zip, que guarda los datos junto al ejecutable.
 
+[2.2.0]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.2.0
 [2.1.2]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.1.2
 [2.1.1]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.1.1
 [2.1.0]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.1.0
