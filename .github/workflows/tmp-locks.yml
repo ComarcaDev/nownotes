@@ -1,0 +1,41 @@
+# TEMPORAL (se borra antes de fusionar): regenera Cargo.lock y package-lock.json en esta rama.
+name: tmp-locks
+
+on:
+  push:
+    branches: [fix/2026-12-17-datos-y-dependencias]
+    paths: [.github/workflows/tmp-locks.yml]
+
+permissions: {}
+
+jobs:
+  locks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo.lock (serde_json, url y la versión de la app)
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+        run: |
+          cd src-tauri
+          cargo update -p serde_json -p url
+          cargo update -p nownotes
+          git diff --stat Cargo.lock
+      - name: package-lock.json (vitest ^4.1.12 y la versión de la app)
+        run: |
+          npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+          git diff --stat package-lock.json
+      - name: Commit
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src-tauri/Cargo.lock package-lock.json
+          git commit -m "Actualizar locks: serde_json, url y vitest ^4.1.12 (versión 2.2.0)" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+          git push
