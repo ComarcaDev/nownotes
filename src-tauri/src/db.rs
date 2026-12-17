@@ -1,6 +1,6 @@
 //! Almacenamiento SQLite: esquema, CRUD y lógica de recordatorios.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
@@ -28,6 +28,11 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("keys", ""),
     ("update_check", "1"),
 ];
+
+/// Versión del esquema de la base de datos que entiende esta versión de la app (`PRAGMA user_version`).
+pub const SCHEMA_VERSION: i64 = 4;
+/// Versión del formato de exportación JSON que escribe y entiende esta versión de la app.
+pub const EXPORT_VERSION: u32 = 1;
 
 /// Días que un elemento permanece en la papelera antes de borrarse definitivamente.
 pub const TRASH_DAYS: i64 = 10;
@@ -223,10 +228,65 @@ pub fn open_in_memory() -> R<Connection> {
     Ok(c)
 }
 
+/// Error con un mensaje propio, que se muestra tal cual al usuario.
+fn user_error(msg: String) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+        Some(msg),
+    )
+}
+
+fn newer_schema_message(v: i64) -> String {
+    format!(
+        "Estos datos son de una versión más nueva de NowNotes (esquema {v}; esta versión admite hasta el {SCHEMA_VERSION}). \
+         Actualiza NowNotes a la última versión para abrirlos; no se ha modificado nada."
+    )
+}
+
+/// Versión del esquema (`user_version`) de una base de datos en disco, leída de su cabecera sin abrirla
+/// con SQLite: no la modifica ni crea archivos `-wal`/`-shm` junto a ella.
+pub fn schema_version_of(path: &Path) -> Result<i64, String> {
+    use std::io::Read;
+    let mut header = [0u8; 100];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .map_err(|e| format!("No se pudo leer la copia: {e}"))?;
+    if !header.starts_with(b"SQLite format 3\0") {
+        return Err("El archivo no es una base de datos de NowNotes".into());
+    }
+    let v = i32::from_be_bytes([header[60], header[61], header[62], header[63]]);
+    Ok(i64::from(v))
+}
+
+/// Comprueba que una base de datos (o copia) la puede usar esta versión: rechaza un esquema más nuevo.
+pub fn check_schema_supported(v: i64) -> Result<(), String> {
+    if v > SCHEMA_VERSION {
+        Err(newer_schema_message(v))
+    } else {
+        Ok(())
+    }
+}
+
+/// Comprueba que esta versión entiende el formato de una exportación.
+pub fn check_export_version(v: u32) -> Result<(), String> {
+    if v > EXPORT_VERSION {
+        Err(format!(
+            "El archivo es de una versión más nueva de NowNotes (formato {v}; esta versión admite hasta el {EXPORT_VERSION}). \
+             Actualiza NowNotes para importarlo."
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Aplica las migraciones pendientes (también tras restaurar una copia antigua).
+/// Si la base de datos es de una versión más nueva de la app, no la toca y devuelve un error claro.
 pub fn init(c: &Connection) -> R<()> {
     c.pragma_update(None, "foreign_keys", "ON")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v > SCHEMA_VERSION {
+        return Err(user_error(newer_schema_message(v)));
+    }
     if v < 1 {
         c.execute_batch(SCHEMA_V1)?;
         c.pragma_update(None, "user_version", 1)?;
@@ -787,15 +847,59 @@ pub fn export_all(c: &Connection) -> R<ExportData> {
     let mut items = st.query_map([], map_item)?.collect::<R<Vec<Item>>>()?;
     attach_tags(c, &mut items)?;
     Ok(ExportData {
-        version: 1,
+        version: EXPORT_VERSION,
         lists: list_lists(c)?,
         items,
         settings: all_settings(c)?,
     })
 }
 
-/// Añade (no reemplaza) listas y elementos de una exportación. Devuelve cuántos elementos se importaron.
-pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<usize> {
+/// Resultado de una importación.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    /// Elementos añadidos.
+    pub imported: usize,
+    /// Elementos que ya existían (mismo tipo, título, texto y fecha de creación) y no se duplicaron.
+    pub skipped: usize,
+}
+
+/// Clave con la que se reconoce un elemento ya importado: tipo, título, texto y fecha de creación,
+/// normalizados igual que al guardar (`save_item`).
+type ItemKey = (String, String, String, i64);
+
+fn item_key(kind: &str, title: &str, body: &str, created_at: i64) -> ItemKey {
+    let kind = if kind == "note" { "note" } else { "task" };
+    (
+        kind.to_string(),
+        title.trim().to_string(),
+        body.to_string(),
+        created_at,
+    )
+}
+
+/// Claves de todos los elementos guardados (también los de la papelera).
+fn existing_item_keys(c: &Connection) -> R<HashSet<ItemKey>> {
+    let mut st = c.prepare("SELECT kind, title, body, created_at FROM items")?;
+    let keys = st
+        .query_map([], |r| {
+            Ok(item_key(
+                &r.get::<_, String>(0)?,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+                r.get(3)?,
+            ))
+        })?
+        .collect::<R<HashSet<_>>>()?;
+    Ok(keys)
+}
+
+/// Añade (no reemplaza) listas y elementos de una exportación. Los elementos que ya existen
+/// (también en la papelera) o que vienen repetidos en el archivo no se duplican.
+pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<ImportResult> {
+    if let Err(msg) = check_export_version(data.version) {
+        return Err(user_error(msg));
+    }
     let tx = c.unchecked_transaction()?;
     let existing = list_lists(&tx)?;
     let mut map: HashMap<i64, i64> = HashMap::new();
@@ -809,7 +913,16 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<usize> {
         };
         map.insert(l.id, id);
     }
+    let mut seen = existing_item_keys(&tx)?;
+    let mut result = ImportResult {
+        imported: 0,
+        skipped: 0,
+    };
     for it in &data.items {
+        if !seen.insert(item_key(&it.kind, &it.title, &it.body, it.created_at)) {
+            result.skipped += 1;
+            continue;
+        }
         let inp = ItemInput {
             id: None,
             kind: it.kind.clone(),
@@ -829,9 +942,10 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<usize> {
              WHERE id=?1",
             params![saved.id, it.done, it.done_at, it.updated_at, now],
         )?;
+        result.imported += 1;
     }
     tx.commit()?;
-    Ok(data.items.len())
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -1047,7 +1161,13 @@ mod tests {
         save_item(&c, &task("A", None, "none"), 1).unwrap();
         let data = export_all(&c).unwrap();
         let c2 = open_in_memory().unwrap();
-        assert_eq!(import_all(&c2, &data, 10).unwrap(), 1);
+        assert_eq!(
+            import_all(&c2, &data, 10).unwrap(),
+            ImportResult {
+                imported: 1,
+                skipped: 0
+            }
+        );
         let lists = list_lists(&c2).unwrap();
         assert_eq!(lists.len(), 2);
         assert_eq!(lists[1].icon, "home");
@@ -1068,5 +1188,75 @@ mod tests {
         let old: List =
             serde_json::from_str(r##"{"id":7,"name":"X","color":"#000","sort":1}"##).unwrap();
         assert_eq!(old.icon, "");
+    }
+
+    fn item_count(c: &Connection) -> i64 {
+        c.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn import_twice_does_not_duplicate() {
+        let c = open_in_memory().unwrap();
+        save_list(&c, None, "Casa", "#ff0000", "home").unwrap();
+        save_item(&c, &task("A", None, "none"), 1).unwrap();
+        save_item(&c, &task("B", Some(5_000), "daily"), 2).unwrap();
+        let data = export_all(&c).unwrap();
+
+        // En la misma base de datos: todo existe ya.
+        let r = import_all(&c, &data, 10).unwrap();
+        assert_eq!((r.imported, r.skipped), (0, 2));
+        assert_eq!(item_count(&c), 2);
+
+        // En otra, la primera vez se importa y la segunda se omite.
+        let c2 = open_in_memory().unwrap();
+        assert_eq!(import_all(&c2, &data, 10).unwrap().imported, 2);
+        let r = import_all(&c2, &data, 10).unwrap();
+        assert_eq!((r.imported, r.skipped), (0, 2));
+        assert_eq!(item_count(&c2), 2);
+        assert_eq!(list_lists(&c2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn import_skips_repeated_items_in_same_file_and_trashed_ones() {
+        let c = open_in_memory().unwrap();
+        let a = save_item(&c, &task("A", None, "none"), 1).unwrap();
+        let mut data = export_all(&c).unwrap();
+        data.items.push(data.items[0].clone());
+        let c2 = open_in_memory().unwrap();
+        let r = import_all(&c2, &data, 10).unwrap();
+        assert_eq!((r.imported, r.skipped), (1, 1));
+
+        // Un elemento en la papelera tampoco se vuelve a crear.
+        delete_item(&c, a.id, 20).unwrap();
+        let mut again = data;
+        again.items.truncate(1);
+        let r = import_all(&c, &again, 30).unwrap();
+        assert_eq!((r.imported, r.skipped), (0, 1));
+        assert_eq!(item_count(&c), 1);
+    }
+
+    #[test]
+    fn import_rejects_newer_format() {
+        let c = open_in_memory().unwrap();
+        let mut data = export_all(&c).unwrap();
+        data.version = EXPORT_VERSION + 1;
+        let err = import_all(&c, &data, 10).unwrap_err().to_string();
+        assert!(err.contains("más nueva"), "{err}");
+    }
+
+    #[test]
+    fn init_rejects_newer_schema_without_touching_it() {
+        let c = open_in_memory().unwrap();
+        c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        let err = init(&c).unwrap_err().to_string();
+        assert!(err.contains("más nueva"), "{err}");
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+        assert!(check_schema_supported(SCHEMA_VERSION).is_ok());
+        assert!(check_schema_supported(SCHEMA_VERSION + 1).is_err());
     }
 }
