@@ -120,6 +120,13 @@ fn prune(d: &Path) {
     }
 }
 
+/// Comprueba, sin modificarla, que esta versión de la app puede restaurar la copia
+/// (rechaza las de una versión más nueva, con un esquema que no conoce).
+pub fn check_restorable(source: &Path) -> Result<(), String> {
+    let v = crate::db::schema_version_of(source)?;
+    crate::db::check_schema_supported(v)
+}
+
 /// Ruta segura de una copia a partir de su nombre (rechaza rutas manipuladas).
 pub fn path_of(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !is_backup_name(name) {
@@ -207,5 +214,23 @@ mod tests {
         assert!(!names.contains(&"nownotes-2026-12-01.db".to_string()));
         assert!(names.contains(&"nownotes-2026-12-10-120004-antes-de-restaurar.db".to_string()));
         assert!(!names.contains(&"nownotes-2026-12-10-120000-antes-de-restaurar.db".to_string()));
+    }
+
+    #[test]
+    fn rejects_backup_from_newer_version() {
+        let data = tmp("newer");
+        let c = crate::db::open(&data.join("nownotes.db")).unwrap();
+        let ok = daily(&c, &data, "2026-12-01").unwrap().unwrap();
+        assert!(check_restorable(&ok).is_ok());
+
+        let newer = dir(&data).join("nownotes-2026-12-02.db");
+        {
+            let n = rusqlite::Connection::open(&newer).unwrap();
+            n.execute_batch("CREATE TABLE t(x)").unwrap();
+            n.pragma_update(None, "user_version", crate::db::SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = check_restorable(&newer).unwrap_err();
+        assert!(err.contains("más nueva"), "{err}");
     }
 }

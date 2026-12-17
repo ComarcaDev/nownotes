@@ -412,6 +412,8 @@ pub fn list_backups(state: State<AppState>) -> Vec<backup::BackupInfo> {
 #[tauri::command]
 pub fn restore_backup(app: AppHandle, state: State<AppState>, name: String) -> Res<()> {
     let source = backup::path_of(&state.data_dir, &name)?;
+    // Antes de tocar nada: una copia de una versión más nueva no se puede restaurar.
+    backup::check_restorable(&source)?;
     {
         let mut c = state.db();
         let stamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
