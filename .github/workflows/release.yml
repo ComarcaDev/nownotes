@@ -1,0 +1,128 @@
+# Publica una versión al subir una etiqueta v<versión> (la misma de package.json y Cargo.toml):
+# comprueba y testea, compila el instalador NSIS y el portable en Windows y crea la Release estable.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Ensayo sin publicar cuando cambia el propio flujo de publicación.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/make-portable.ps1
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Compilar (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Comprobar la versión
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $cargo = Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1
+          if ($cargo.Matches[0].Groups[1].Value -ne $v) { throw "Cargo.toml no coincide con package.json ($v)" }
+          if ($env:GITHUB_REF -like 'refs/tags/*' -and "v$v" -ne $env:GITHUB_REF_NAME) { throw "La etiqueta $env:GITHUB_REF_NAME no coincide con la versión $v" }
+          if (-not (Select-String -Path CHANGELOG.md -SimpleMatch "## [$v]")) { throw "CHANGELOG.md no tiene la sección $v" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Comprobar interfaz (svelte-check)
+        run: npm run check
+
+      - name: Tests de la interfaz
+        run: npm run test:ui
+
+      - name: Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      - name: Compilar instalador (NSIS)
+        run: npx tauri build -- --locked
+
+      - name: Portable y notas
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          ./scripts/make-portable.ps1
+          $files = "NowNotes_${env:VERSION}_x64-setup.exe", "NowNotes_${env:VERSION}_x64_portable.zip"
+          foreach ($f in $files) { if (-not (Test-Path "release/$f")) { throw "Falta release/$f" } }
+          Push-Location release
+          $files | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_ } |
+            Set-Content -Path SHA256SUMS.txt -Encoding ascii
+          Pop-Location
+          $log = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($log, "(?ms)^## \[$([regex]::Escape($env:VERSION))\][^\n]*\n(.*?)(?=^## |\z)")
+          $notes = $m.Groups[1].Value.Trim() + "`n`nTus datos no cambian: instala ``NowNotes_${env:VERSION}_x64-setup.exe`` encima de la versión anterior, o usa el portable ``NowNotes_${env:VERSION}_x64_portable.zip``."
+          Set-Content -Path release/notas.md -Value $notes -Encoding utf8NoBOM
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nownotes-${{ steps.version.outputs.version }}
+          path: |
+            release/NowNotes_${{ steps.version.outputs.version }}_x64-setup.exe
+            release/NowNotes_${{ steps.version.outputs.version }}_x64_portable.zip
+            release/SHA256SUMS.txt
+            release/notas.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publicar la Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: nownotes-${{ needs.build.outputs.version }}
+          path: out
+
+      - name: Crear la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd out
+          sha256sum -c SHA256SUMS.txt
+          gh release create "v${VERSION}" \
+            "NowNotes_${VERSION}_x64-setup.exe" \
+            "NowNotes_${VERSION}_x64_portable.zip" \
+            SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "NowNotes ${VERSION}" \
+            --notes-file notas.md \
+            --verify-tag --latest
