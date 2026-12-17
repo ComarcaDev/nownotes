@@ -23,7 +23,8 @@ Ligera (unos 2 MB), moderna y sin cuentas: todo se guarda en tu equipo.
 - **Recordatorios** con notificación de Windows, ventana de aviso y sonido. Pueden repetirse (cada día, días laborables, semana, mes o año) y posponerse 5 min, 1 h o hasta mañana.
 - **Organización** con listas, etiquetas, búsqueda, elementos fijados y orden manual arrastrando. Cada lista puede tener su color y un icono según la actividad (trabajo, estudio, cocina, viaje…): clic en su punto o clic derecho sobre ella.
 - **Papelera** que guarda lo eliminado 10 días por si necesitas recuperarlo.
-- **Copias de seguridad automáticas** diarias (se guardan las últimas 7) y restaurables desde Ajustes.
+- **Copias de seguridad automáticas** diarias (se guardan las últimas 7) y restaurables desde Ajustes. Antes de restaurar se guarda una copia del estado actual (se conservan las últimas 3, aparte de las diarias).
+- **Exportar e importar en JSON**: importar el mismo archivo dos veces no duplica nada.
 - **Modo mínimo**: una ventana compacta tipo widget con Hoy, Tareas y Notas, buscador y selector de tarea o nota.
 - **Anclar la ventana** encima de todas las demás, en cualquiera de los dos modos.
 - **Diseño Windows 11** con efecto Mica. Tema oscuro por defecto y claro con un clic en el sol o la luna.
@@ -84,6 +85,8 @@ npm run test:ui       # tests de la interfaz (fechas en lenguaje natural)
 npm test              # tests de Rust
 npm run release       # instalador + zip portable en release/
 ```
+
+**Publicar una versión:** sube la versión en `package.json` y `src-tauri/Cargo.toml` (y los locks), añade su sección en `CHANGELOG.md` y, con los cambios en `main`, sube la etiqueta `v<versión>`. El flujo [release.yml](.github/workflows/release.yml) comprueba, testea, compila en Windows y publica la Release con el instalador, el portable y `SHA256SUMS.txt`.
 
 ## Estructura
 
