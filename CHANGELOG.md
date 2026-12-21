@@ -2,6 +2,23 @@
 
 Todos los cambios relevantes de NowNotes (antes «Apunta») se documentan aquí. El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/lang/es/).
 
+## [2.2.1] - 2026-12-21
+
+Incluye también todos los cambios de 2.2.0.
+
+### Corregido
+- **Buscar «50%» o «mi_archivo» encuentra justo eso**: `%` y `_` se buscan como texto (antes funcionaban como comodines y aparecían resultados de más).
+- **Actualizar es más seguro**: cada paso de actualización de la base de datos se guarda entero o no se guarda. Si la app se cerraba justo en ese momento, el siguiente arranque podía fallar con «duplicate column».
+- **Guardar una tarea con sus etiquetas, disparar los avisos, restaurar de la papelera, borrar una lista y reordenar** se guardan de una vez (todo o nada).
+- **Exportar** escribe primero en un archivo temporal y luego lo renombra: si falla a medias, la copia que ya tenías en esa ruta queda intacta.
+- **Importar** acepta archivos guardados con BOM (p. ej. desde el Bloc de notas) y rechaza archivos de más de 200 MB con un mensaje claro.
+
+### Seguridad
+- La app solo lee del disco, por su cuenta, la imagen de fondo guardada (hasta 15 MB) y el sonido propio elegido en Ajustes (hasta 50 MB). Antes ese comando aceptaba cualquier ruta.
+
+### Interno
+- Dependabot avisa cada semana de parches y versiones menores (Cargo, npm y GitHub Actions). Las versiones mayores, `rusqlite`/`libsqlite3-sys` y las menores de Tauri se revisan a mano.
+
 ## [2.2.0] - 2026-12-17
 
 ### Corregido
@@ -148,6 +165,7 @@ Primera versión estable.
 ### Distribución
 - Instalador NSIS para el usuario actual (sin permisos de administrador) y versión portable en .zip, que guarda los datos junto al ejecutable.
 
+[2.2.1]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.2.1
 [2.2.0]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.2.0
 [2.1.2]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.1.2
 [2.1.1]: https://github.com/ComarcaDev/nownotes/releases/tag/v2.1.1
