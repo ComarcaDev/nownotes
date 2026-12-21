@@ -88,6 +88,8 @@ npm run release       # instalador + zip portable en release/
 
 **Publicar una versión:** sube la versión en `package.json` y `src-tauri/Cargo.toml` (y los locks), añade su sección en `CHANGELOG.md` y, con los cambios en `main`, sube la etiqueta `v<versión>`. El flujo [release.yml](.github/workflows/release.yml) comprueba, testea, compila en Windows y publica la Release con el instalador, el portable y `SHA256SUMS.txt`.
 
+**Dependencias:** [Dependabot](.github/dependabot.yml) abre cada semana un PR por ecosistema (Cargo, npm y GitHub Actions) con parches y versiones menores; el CI los comprueba antes de fusionar. Las versiones mayores, `rusqlite`/`libsqlite3-sys` y las menores de Tauri (el crate y `@tauri-apps/*` deben ir a la par) se suben a mano.
+
 ## Estructura
 
 ```
