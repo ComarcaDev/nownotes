@@ -287,23 +287,39 @@ pub fn init(c: &Connection) -> R<()> {
     if v > SCHEMA_VERSION {
         return Err(user_error(newer_schema_message(v)));
     }
-    if v < 1 {
-        c.execute_batch(SCHEMA_V1)?;
-        c.pragma_update(None, "user_version", 1)?;
-    }
-    if v < 2 {
-        c.execute_batch(SCHEMA_V2)?;
-        c.pragma_update(None, "user_version", 2)?;
-    }
-    if v < 3 {
-        c.execute_batch(SCHEMA_V3)?;
-        c.pragma_update(None, "user_version", 3)?;
-    }
-    if v < 4 {
-        c.execute_batch(SCHEMA_V4)?;
-        c.pragma_update(None, "user_version", 4)?;
+    for (to, sql) in [
+        (1, SCHEMA_V1),
+        (2, SCHEMA_V2),
+        (3, SCHEMA_V3),
+        (4, SCHEMA_V4),
+    ] {
+        if v < to {
+            migrate_step(c, sql, to)?;
+        }
     }
     Ok(())
+}
+
+/// Un paso de migración en su propia transacción: el cambio de esquema y la nueva `user_version` se
+/// guardan juntos. Si la app se cierra a medias, al arrancar se repite el paso entero (antes quedaba
+/// la columna añadida sin subir la versión y el siguiente arranque fallaba con «duplicate column»).
+fn migrate_step(c: &Connection, sql: &str, to: i64) -> R<()> {
+    let tx = c.unchecked_transaction()?;
+    tx.execute_batch(sql)?;
+    tx.pragma_update(None, "user_version", to)?;
+    tx.commit()
+}
+
+/// Ejecuta `f` como una sola transacción (todo o nada, y un solo guardado en disco).
+/// Si ya hay una transacción abierta (p. ej. dentro de `import_all`), forma parte de ella.
+fn atomic<T>(c: &Connection, f: impl FnOnce(&Connection) -> R<T>) -> R<T> {
+    if !c.is_autocommit() {
+        return f(c);
+    }
+    let tx = c.unchecked_transaction()?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
 }
 
 // ---------- ajustes ----------
@@ -445,6 +461,18 @@ pub fn get_item(c: &Connection, id: i64) -> R<Option<Item>> {
 const TASK_ORDER: &str = "pinned DESC, (sort <> 0), sort, (COALESCE(due_at, remind_at) IS NULL), COALESCE(due_at, remind_at), created_at DESC";
 const NOTE_ORDER: &str = "pinned DESC, (sort <> 0), sort, updated_at DESC";
 
+/// Escapa los comodines de `LIKE` (`%`, `_` y la propia barra invertida) para buscar el texto tal cual.
+fn escape_like(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    for ch in q.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn query_items(c: &Connection, f: &Filter, end_of_today: i64) -> R<Vec<Item>> {
     let mut wh: Vec<String> = vec![];
     let mut ps: Vec<Value> = vec![];
@@ -455,9 +483,9 @@ pub fn query_items(c: &Connection, f: &Filter, end_of_today: i64) -> R<Vec<Item>
         wh.push("deleted_at IS NOT NULL".into());
         order = "deleted_at DESC";
     } else if let Some(q) = search {
-        wh.push("(title LIKE ?1 OR body LIKE ?1)".into());
+        wh.push(r"(title LIKE ?1 ESCAPE '\' OR body LIKE ?1 ESCAPE '\')".into());
         wh.push(ALIVE.into());
-        ps.push(Value::Text(format!("%{q}%")));
+        ps.push(Value::Text(format!("%{}%", escape_like(q))));
         order = "done, updated_at DESC";
     } else {
         match f.view.as_str() {
@@ -516,7 +544,12 @@ pub fn query_items(c: &Connection, f: &Filter, end_of_today: i64) -> R<Vec<Item>
     Ok(items)
 }
 
+/// Crea o actualiza un elemento con sus etiquetas, todo en una transacción.
 pub fn save_item(c: &Connection, inp: &ItemInput, now: i64) -> R<Item> {
+    atomic(c, |c| save_item_in(c, inp, now))
+}
+
+fn save_item_in(c: &Connection, inp: &ItemInput, now: i64) -> R<Item> {
     let list_id = inp.list_id.unwrap_or(1);
     let kind = if inp.kind == "note" { "note" } else { "task" };
     let recur = recurrence::normalize(&inp.recur);
@@ -557,14 +590,13 @@ pub fn save_item(c: &Connection, inp: &ItemInput, now: i64) -> R<Item> {
 
 /// Guarda el orden manual: `ids` en el orden en que deben mostrarse.
 pub fn reorder_items(c: &Connection, ids: &[i64]) -> R<()> {
-    let tx = c.unchecked_transaction()?;
-    for (i, id) in ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE items SET sort=?2 WHERE id=?1",
-            params![id, i as i64 + 1],
-        )?;
-    }
-    tx.commit()
+    atomic(c, |c| {
+        let mut st = c.prepare("UPDATE items SET sort=?2 WHERE id=?1")?;
+        for (i, id) in ids.iter().enumerate() {
+            st.execute(params![id, i as i64 + 1])?;
+        }
+        Ok(())
+    })
 }
 
 // ---------- papelera ----------
@@ -595,13 +627,15 @@ pub fn delete_item(c: &Connection, id: i64, now: i64) -> R<()> {
 }
 
 pub fn restore_item(c: &Connection, id: i64) -> R<()> {
-    c.execute("UPDATE items SET deleted_at=NULL WHERE id=?1", [id])?;
-    // Si su lista se borró mientras estaba en la papelera, vuelve a la bandeja de entrada.
-    c.execute(
-        "UPDATE items SET list_id=1 WHERE id=?1 AND list_id NOT IN (SELECT id FROM lists)",
-        [id],
-    )?;
-    Ok(())
+    atomic(c, |c| {
+        c.execute("UPDATE items SET deleted_at=NULL WHERE id=?1", [id])?;
+        // Si su lista se borró mientras estaba en la papelera, vuelve a la bandeja de entrada.
+        c.execute(
+            "UPDATE items SET list_id=1 WHERE id=?1 AND list_id NOT IN (SELECT id FROM lists)",
+            [id],
+        )?;
+        Ok(())
+    })
 }
 
 pub fn delete_forever(c: &Connection, id: i64) -> R<()> {
@@ -663,6 +697,11 @@ struct DueRow {
 
 /// Devuelve los ids cuyo aviso ha vencido y actualiza su estado para no repetirlo.
 pub fn fire_due(c: &Connection, now: i64) -> R<Vec<i64>> {
+    // Todo o nada: si falla a medias, en la siguiente vuelta se vuelven a ver los mismos avisos.
+    atomic(c, |c| fire_due_in(c, now))
+}
+
+fn fire_due_in(c: &Connection, now: i64) -> R<Vec<i64>> {
     let rows: Vec<DueRow> = {
         let mut st = c.prepare(
             "SELECT id, recur, remind_at, due_at, snoozed_until IS NOT NULL FROM items
@@ -787,9 +826,11 @@ pub fn delete_list(c: &Connection, id: i64) -> R<()> {
     if id == 1 {
         return Ok(()); // la bandeja de entrada no se borra
     }
-    c.execute("UPDATE items SET list_id=1 WHERE list_id=?1", [id])?;
-    c.execute("DELETE FROM lists WHERE id=?1", [id])?;
-    Ok(())
+    atomic(c, |c| {
+        c.execute("UPDATE items SET list_id=1 WHERE list_id=?1", [id])?;
+        c.execute("DELETE FROM lists WHERE id=?1", [id])?;
+        Ok(())
+    })
 }
 
 pub fn list_tags(c: &Connection) -> R<Vec<TagCount>> {
@@ -900,8 +941,11 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<ImportResult
     if let Err(msg) = check_export_version(data.version) {
         return Err(user_error(msg));
     }
-    let tx = c.unchecked_transaction()?;
-    let existing = list_lists(&tx)?;
+    atomic(c, |tx| import_items(tx, data, now))
+}
+
+fn import_items(tx: &Connection, data: &ExportData, now: i64) -> R<ImportResult> {
+    let existing = list_lists(tx)?;
     let mut map: HashMap<i64, i64> = HashMap::new();
     for l in &data.lists {
         let id = match existing
@@ -909,11 +953,11 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<ImportResult
             .find(|e| e.name.eq_ignore_ascii_case(&l.name))
         {
             Some(e) => e.id,
-            None => save_list(&tx, None, &l.name, &l.color, &l.icon)?,
+            None => save_list(tx, None, &l.name, &l.color, &l.icon)?,
         };
         map.insert(l.id, id);
     }
-    let mut seen = existing_item_keys(&tx)?;
+    let mut seen = existing_item_keys(tx)?;
     let mut result = ImportResult {
         imported: 0,
         skipped: 0,
@@ -935,7 +979,7 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<ImportResult
             pinned: it.pinned,
             tags: it.tags.clone(),
         };
-        let saved = save_item(&tx, &inp, it.created_at)?;
+        let saved = save_item(tx, &inp, it.created_at)?;
         tx.execute(
             "UPDATE items SET done=?2, done_at=?3, updated_at=?4,
                notified = CASE WHEN recur='none' AND remind_at IS NOT NULL AND remind_at <= ?5 THEN 1 ELSE 0 END
@@ -944,7 +988,6 @@ pub fn import_all(c: &Connection, data: &ExportData, now: i64) -> R<ImportResult
         )?;
         result.imported += 1;
     }
-    tx.commit()?;
     Ok(result)
 }
 
@@ -1243,6 +1286,76 @@ mod tests {
         data.version = EXPORT_VERSION + 1;
         let err = import_all(&c, &data, 10).unwrap_err().to_string();
         assert!(err.contains("más nueva"), "{err}");
+    }
+
+    #[test]
+    fn search_matches_wildcards_literally() {
+        let c = open_in_memory().unwrap();
+        for t in [
+            "Subir 50% del pago",
+            "Subir 500 cajas",
+            "mi_archivo",
+            "miXarchivo",
+            r"C:\temp",
+        ] {
+            save_item(&c, &task(t, None, "none"), 1).unwrap();
+        }
+        let titles = |q: &str| -> Vec<String> {
+            let mut s = f("tasks");
+            s.search = Some(q.into());
+            query_items(&c, &s, 0)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.title)
+                .collect()
+        };
+        assert_eq!(titles("50%"), vec!["Subir 50% del pago"]);
+        assert_eq!(titles("mi_"), vec!["mi_archivo"]);
+        assert_eq!(titles(r"C:\t"), vec![r"C:\temp"]);
+        assert_eq!(titles("subir").len(), 2); // sin distinguir mayúsculas, como antes
+    }
+
+    #[test]
+    fn failed_migration_step_changes_nothing() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        // El segundo CREATE falla: el primero tampoco debe quedar, ni la versión subir.
+        assert!(migrate_step(&c, "CREATE TABLE x(a); CREATE TABLE x(a);", 2).is_err());
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 1);
+        let tables: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+    }
+
+    #[test]
+    fn atomic_rolls_back_on_error_and_joins_open_transactions() {
+        let c = open_in_memory().unwrap();
+        let r: R<()> = atomic(&c, |c| {
+            c.execute(
+                "INSERT INTO items(kind, title, created_at, updated_at) VALUES('task', 'X', 1, 1)",
+                [],
+            )?;
+            Err(rusqlite::Error::QueryReturnedNoRows)
+        });
+        assert!(r.is_err());
+        assert_eq!(item_count(&c), 0);
+        assert!(c.is_autocommit()); // no queda ninguna transacción abierta
+
+        // Dentro de otra transacción no abre una nueva (no falla) y se deshace con ella.
+        {
+            let tx = c.unchecked_transaction().unwrap();
+            save_item(&tx, &task("Dentro", None, "none"), 1).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert_eq!(item_count(&c), 0);
     }
 
     #[test]
