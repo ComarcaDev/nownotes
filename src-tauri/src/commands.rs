@@ -1,6 +1,7 @@
 //! Comandos que llama la interfaz.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -163,7 +164,7 @@ const BACKGROUND_STEM: &str = "background";
 const BACKGROUND_EXTS: [&str; 4] = ["jpg", "jpeg", "png", "webp"];
 const BACKGROUND_MAX_BYTES: u64 = 15 * 1024 * 1024;
 
-fn background_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn background_files(dir: &Path) -> Vec<std::path::PathBuf> {
     BACKGROUND_EXTS
         .iter()
         .map(|ext| dir.join(format!("{BACKGROUND_STEM}.{ext}")))
@@ -183,7 +184,7 @@ pub fn background_path(state: State<AppState>) -> Option<String> {
 /// Copia la imagen elegida a la carpeta de datos (así funciona también en modo portable).
 #[tauri::command]
 pub fn set_background(state: State<AppState>, path: String) -> Res<String> {
-    let src = std::path::Path::new(&path);
+    let src = Path::new(&path);
     let ext = src
         .extension()
         .and_then(|x| x.to_str())
@@ -198,12 +199,18 @@ pub fn set_background(state: State<AppState>, path: String) -> Res<String> {
     }
     // Se copia primero a un temporal: si falla, la imagen anterior sigue intacta.
     let tmp = state.data_dir.join(format!("{BACKGROUND_STEM}.tmp"));
-    std::fs::copy(src, &tmp).map_err(e)?;
+    if let Err(err) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e(err));
+    }
     for old in background_files(&state.data_dir) {
         let _ = std::fs::remove_file(old);
     }
     let dest = state.data_dir.join(format!("{BACKGROUND_STEM}.{ext}"));
-    std::fs::rename(&tmp, &dest).map_err(e)?;
+    if let Err(err) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e(err));
+    }
     Ok(dest.to_string_lossy().into_owned())
 }
 
@@ -437,10 +444,65 @@ pub fn open_backups_dir(app: AppHandle, state: State<AppState>) -> Res<()> {
 
 // ---------- archivos ----------
 // Las rutas llegan de diálogos nativos de la propia app (sin contenido remoto y con CSP estricta).
+// Aun así, cada comando acepta solo lo que necesita y con un tope de tamaño (defensa en profundidad).
 
+/// Tamaño máximo del sonido propio de los avisos.
+const SOUND_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Tamaño máximo de un archivo de exportación que se importa.
+const IMPORT_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+/// Lee un archivo entero si no pasa de `max` bytes.
+fn read_limited(path: &Path, max: u64) -> Res<Vec<u8>> {
+    let size = std::fs::metadata(path).map_err(e)?.len();
+    if size > max {
+        return Err(format!(
+            "El archivo pesa más de {} MB.",
+            max / (1024 * 1024)
+        ));
+    }
+    std::fs::read(path).map_err(e)
+}
+
+/// Escribe `bytes` en `tmp`, lo guarda en disco y lo renombra a `dest` (reemplaza el anterior).
+fn write_then_rename(tmp: &Path, dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, dest)
+}
+
+/// Escribe el archivo de forma atómica: primero en un temporal junto al destino y luego lo renombra.
+/// Si algo falla (disco lleno, se corta la luz…), el archivo anterior sigue intacto y no queda uno a medias.
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Res<()> {
+    let mut tmp_name = dest.file_name().ok_or("Ruta no válida")?.to_os_string();
+    tmp_name.push(".nownotes-tmp");
+    let tmp = dest.with_file_name(tmp_name);
+    write_then_rename(&tmp, dest, bytes).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp);
+        e(err)
+    })
+}
+
+/// Lee un archivo para la interfaz: solo la imagen de fondo guardada o el sonido propio elegido
+/// en Ajustes, con su tope de tamaño (antes aceptaba cualquier ruta y cualquier tamaño).
 #[tauri::command]
-pub fn read_file_bytes(path: String) -> Res<tauri::ipc::Response> {
-    let bytes = std::fs::read(&path).map_err(e)?;
+pub fn read_file_bytes(state: State<AppState>, path: String) -> Res<tauri::ipc::Response> {
+    let wanted = Path::new(&path);
+    let max = if background_files(&state.data_dir)
+        .iter()
+        .any(|p| p.as_path() == wanted)
+    {
+        BACKGROUND_MAX_BYTES
+    } else if !path.is_empty() && state.setting("sound_path") == path {
+        SOUND_MAX_BYTES
+    } else {
+        return Err(
+            "Solo se pueden leer la imagen de fondo y el sonido elegidos en Ajustes.".into(),
+        );
+    };
+    let bytes = read_limited(wanted, max)?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -448,14 +510,18 @@ pub fn read_file_bytes(path: String) -> Res<tauri::ipc::Response> {
 pub fn export_data(state: State<AppState>, path: String) -> Res<()> {
     let data = read(&state, db::export_all)?;
     let json = serde_json::to_string_pretty(&data).map_err(e)?;
-    std::fs::write(path, json).map_err(e)
+    write_atomic(Path::new(&path), json.as_bytes())
 }
 
 #[tauri::command]
 pub fn import_data(app: AppHandle, state: State<AppState>, path: String) -> Res<db::ImportResult> {
-    let text = std::fs::read_to_string(path).map_err(e)?;
+    let bytes = read_limited(Path::new(&path), IMPORT_MAX_BYTES)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "Archivo no válido: no es texto UTF-8.".to_string())?;
+    // Un editor como el Bloc de notas puede añadir la marca BOM al guardar: se ignora.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let data: db::ExportData =
-        serde_json::from_str(&text).map_err(|err| format!("Archivo no válido: {err}"))?;
+        serde_json::from_str(text).map_err(|err| format!("Archivo no válido: {err}"))?;
     db::check_export_version(data.version)?;
     mutate(&app, &state, |c| db::import_all(c, &data, db::now_ms()))
 }
@@ -492,7 +558,37 @@ pub async fn set_ui_mode(app: AppHandle, mode: String) -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::today_summary;
+    use super::{read_limited, today_summary, write_atomic};
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("nownotes-cmd-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn write_atomic_replaces_without_leaving_temp_files() {
+        let d = tmp("atomic");
+        let dest = d.join("copia.json");
+        write_atomic(&dest, b"uno").unwrap();
+        write_atomic(&dest, b"dos").unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "dos");
+        let files: Vec<_> = std::fs::read_dir(&d).unwrap().collect();
+        assert_eq!(files.len(), 1, "solo queda el destino");
+        // Si no se puede escribir (la carpeta no existe), no queda nada.
+        assert!(write_atomic(&d.join("no-existe").join("x.json"), b"x").is_err());
+    }
+
+    #[test]
+    fn read_limited_rejects_big_files() {
+        let d = tmp("limit");
+        let f = d.join("a.bin");
+        std::fs::write(&f, [0u8; 10]).unwrap();
+        assert_eq!(read_limited(&f, 10).unwrap().len(), 10);
+        assert!(read_limited(&f, 9).is_err());
+        assert!(read_limited(&d.join("falta.bin"), 10).is_err());
+    }
 
     #[test]
     fn tray_summary_uses_correct_plurals() {
