@@ -2,7 +2,9 @@
 
 Todos los cambios relevantes de NowNotes (antes «Apunta») se documentan aquí. El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/lang/es/).
 
-## [Sin publicar]
+## [2.2.1] - 2026-12-23
+
+Incluye también todos los cambios de 2.2.0, que no se publicó por separado: importar dos veces ya no duplica y siempre se conservan las 7 copias diarias ([detalle](https://github.com/ComarcaDev/nownotes/blob/main/CHANGELOG.md)).
 
 ### Corregido
 - **«Reunión a las 8 de la mañana» se guarda a las 8:00.** Antes ganaba «de la mañana» y quedaba a las 9:00. También entiende «a las 8 de la noche» y «esta noche a las 9».
@@ -10,12 +12,6 @@ Todos los cambios relevantes de NowNotes (antes «Apunta») se documentan aquí.
 - **Marcar como hecha una tarea que se repite, después de que suene su aviso, ya no se salta una repetición**, tampoco si la pospusiste.
 - **Un aviso que se repite ya no suena dos veces** si tenías la nota abierta en el editor cuando sonó y luego seguiste escribiendo.
 - La copia diaria se escribe con un nombre provisional: si se corta la luz a medias, no queda una copia rota dada por buena.
-
-## [2.2.1] - 2026-12-21
-
-Incluye también todos los cambios de 2.2.0.
-
-### Corregido
 - **Buscar «50%» o «mi_archivo» encuentra justo eso**: `%` y `_` se buscan como texto (antes funcionaban como comodines y aparecían resultados de más).
 - **Actualizar es más seguro**: cada paso de actualización de la base de datos se guarda entero o no se guarda. Si la app se cerraba justo en ese momento, el siguiente arranque podía fallar con «duplicate column».
 - **Guardar una tarea con sus etiquetas, disparar los avisos, restaurar de la papelera, borrar una lista y reordenar** se guardan de una vez (todo o nada).
