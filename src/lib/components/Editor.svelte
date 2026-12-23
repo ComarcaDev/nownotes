@@ -36,8 +36,10 @@
 
   // svelte-ignore state_referenced_locally
   let d = $state<Draft>(load(item));
+  // Un aviso que se repite mueve sus fechas al sonar sin contar como edición: también se miran.
+  const stamp = (it: Item) => `${it.updatedAt}|${it.dueAt}|${it.remindAt}`;
   // svelte-ignore state_referenced_locally
-  let lastSeen = item.updatedAt;
+  let lastSeen = stamp(item);
   let version = 0;
   let savedVersion = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -48,7 +50,7 @@
 
   // Si el elemento cambia desde fuera (aviso pospuesto, marcado en la lista…) y no hay cambios sin guardar, se recarga.
   $effect(() => {
-    const u = item.updatedAt;
+    const u = stamp(item);
     if (u !== lastSeen && version === savedVersion) {
       lastSeen = u;
       d = load(item);
@@ -79,7 +81,7 @@
       })
     );
     if (!saved) return; // el toast ya avisó; se reintentará con el siguiente cambio
-    lastSeen = saved.updatedAt;
+    lastSeen = stamp(saved);
     savedVersion = v;
   }
 
