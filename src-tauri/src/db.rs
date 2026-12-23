@@ -662,13 +662,24 @@ pub fn purge_trash(c: &Connection, now: i64) -> R<usize> {
 }
 
 /// Marca/desmarca. En tareas que se repiten, "hecha" mueve las fechas a la siguiente repetición.
-pub fn toggle_done(c: &Connection, id: i64, now: i64) -> R<Item> {
+///
+/// `alerted`: su aviso ya sonó y sigue sin atender. Al sonar, `fire_due` ya la pasó a la
+/// siguiente repetición; moverla otra vez se saltaría una (p. ej. la pastilla de mañana).
+pub fn toggle_done(c: &Connection, id: i64, now: i64, alerted: bool) -> R<Item> {
     let it = get_item(c, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if !it.done && it.recur != "none" && (it.due_at.is_some() || it.remind_at.is_some()) {
         let adv = |d: i64| recurrence::next_after_ms(d, &it.recur, now.max(d)).unwrap_or(d);
+        let (due, remind) = match it.remind_at {
+            Some(r) if alerted || it.snoozed_until.is_some() => {
+                // La fecha límite se queda atrás si el aviso era de días antes: esa sí avanza.
+                let due = it.due_at.map(|d| if d + DAY_MS <= r { adv(d) } else { d });
+                (due, Some(r))
+            }
+            r => (it.due_at.map(adv), r.map(adv)),
+        };
         c.execute(
             "UPDATE items SET due_at=?2, remind_at=?3, notified=0, snoozed_until=NULL, updated_at=?4 WHERE id=?1",
-            params![id, it.due_at.map(adv), it.remind_at.map(adv), now],
+            params![id, due, remind, now],
         )?;
     } else if it.done {
         c.execute(
@@ -1041,7 +1052,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found.len(), 1);
-        let done = toggle_done(&c, it.id, 2000).unwrap();
+        let done = toggle_done(&c, it.id, 2000, false).unwrap();
         assert!(done.done);
         assert_eq!(query_items(&c, &f("done"), 0).unwrap().len(), 1);
         // «Vaciar completadas» mueve a la papelera
@@ -1195,6 +1206,50 @@ mod tests {
         let next = after.remind_at.unwrap();
         assert!(next > start && next <= start + day + HOUR_MS);
         assert!(fire_due(&c, start + 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn completing_after_the_alert_does_not_skip_an_occurrence() {
+        let c = open_in_memory().unwrap();
+        let start = 1_800_000_000_000;
+        let next = |t| recurrence::next_after_ms(t, "daily", t).unwrap();
+        let mut input = task("Pastilla", Some(start), "daily");
+        input.due_at = Some(start - 6 * HOUR_MS);
+        let it = save_item(&c, &input, 1000).unwrap();
+
+        // Suena hoy y se marca hecha: queda la de mañana, no la de pasado.
+        fire_due(&c, start + 1).unwrap();
+        let done = toggle_done(&c, it.id, start + 2, true).unwrap();
+        assert!(!done.done);
+        assert_eq!(done.remind_at, Some(next(start)));
+        assert_eq!(done.due_at, Some(next(start - 6 * HOUR_MS)));
+
+        // Antes de que suene, completarla sí salta a la siguiente.
+        let done = toggle_done(&c, it.id, start + 3, false).unwrap();
+        assert_eq!(done.remind_at, Some(next(next(start))));
+
+        // Pospuesta: la de hoy sigue pendiente hasta que se marca.
+        let t = next(next(start));
+        fire_due(&c, t + 1).unwrap();
+        snooze(&c, it.id, t + HOUR_MS).unwrap();
+        let done = toggle_done(&c, it.id, t + 2, false).unwrap();
+        assert_eq!(done.remind_at, Some(next(t)));
+        assert_eq!(done.snoozed_until, None);
+        assert!(fire_due(&c, t + 2 * HOUR_MS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn completing_a_reminder_set_days_before_moves_its_due_date() {
+        let c = open_in_memory().unwrap();
+        let start = 1_800_000_000_000;
+        let next = |t| recurrence::next_after_ms(t, "weekly", t).unwrap();
+        let mut input = task("Informe", Some(start), "weekly");
+        input.due_at = Some(start + 2 * DAY_MS);
+        let it = save_item(&c, &input, 1000).unwrap();
+        fire_due(&c, start + 1).unwrap();
+        let done = toggle_done(&c, it.id, start + 2, true).unwrap();
+        assert_eq!(done.remind_at, Some(next(start)));
+        assert_eq!(done.due_at, Some(next(start + 2 * DAY_MS)));
     }
 
     #[test]

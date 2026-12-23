@@ -57,6 +57,29 @@ describe("parseDate", () => {
     expect(parseDate("estudiar mañana por la mañana", NOW)!.remindAt).toBe(at(2026, 11, 19, 9));
   });
 
+  it("la hora escrita manda sobre el momento del día", () => {
+    const r = parseDate("reunión a las 11 de la mañana", NOW)!;
+    expect(r.title).toBe("reunión");
+    expect(r.remindAt).toBe(at(2026, 11, 18, 11));
+    const t = parseDate("gimnasio mañana a las 6 de la mañana", NOW)!;
+    expect(t.title).toBe("gimnasio");
+    expect(t.remindAt).toBe(at(2026, 11, 19, 6));
+    const n = parseDate("cena esta noche a las 9", NOW)!;
+    expect(n.title).toBe("cena");
+    expect(n.remindAt).toBe(at(2026, 11, 18, 21));
+    expect(parseDate("cine a las 8 de la noche", NOW)!).toMatchObject({ title: "cine", remindAt: at(2026, 11, 18, 20) });
+    expect(parseDate("médico el lunes a las 4:30 de la tarde", NOW)!).toMatchObject({
+      title: "médico", remindAt: at(2026, 11, 23, 16, 30),
+    });
+    expect(parseDate("el turno de la noche del hospital", NOW)).toBeNull();
+  });
+
+  it("no recorta letras del título al detectar dos fragmentos juntos", () => {
+    expect(parseDate("leer 5 may 10 poemas", NOW)!.title).toBe("leer 10 poemas");
+    expect(parseDate("pagar el 5 dic 10:30 luz", NOW)!).toMatchObject({ title: "pagar luz", remindAt: at(2026, 12, 5, 10, 30) });
+    expect(parseDate("llamar a Pepe por la mañana, comprar pan", NOW)!.title).toBe("llamar a Pepe, comprar pan");
+  });
+
   it("pasado mañana", () => {
     const r = parseDate("enviar informe pasado mañana", NOW)!;
     expect(r.title).toBe("enviar informe");

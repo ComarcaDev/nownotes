@@ -49,7 +49,13 @@ pub fn daily(c: &Connection, data_dir: &Path, day: &str) -> Result<Option<PathBu
     if target.exists() {
         return Ok(None);
     }
-    copy_to(c, &target)?;
+    // Con un nombre provisional: si se corta a medias, la copia del día no queda rota y dada por hecha.
+    let tmp = d.join(format!("{PREFIX}en-curso.tmp"));
+    if tmp.exists() {
+        fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+    }
+    copy_to(c, &tmp)?;
+    fs::rename(&tmp, &target).map_err(|e| e.to_string())?;
     prune(&d);
     Ok(Some(target))
 }

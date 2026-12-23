@@ -35,16 +35,26 @@ function fold(s: string): string {
 type Span = { start: number; end: number };
 
 export function parseDate(text: string, now: Date = new Date()): Parsed | null {
-  const src = fold(text);
+  let src = fold(text);
   if (src.length !== text.length) return null; // por seguridad: no deberían diferir
   const spans: Span[] = [];
+  const before: string[] = [];
   const take = (re: RegExp): RegExpExecArray | null => {
     re.lastIndex = 0;
     const m = re.exec(src);
     if (!m) return null;
     const start = m.index + (m[0].length - m[0].trimStart().length);
-    spans.push({ start, end: m.index + m[0].length });
+    const end = m.index + m[0].length;
+    spans.push({ start, end });
+    // Lo ya interpretado se tapa: si otra regla lo volviera a tomar, el título perdería letras.
+    before.push(src);
+    src = src.slice(0, start) + "\0".repeat(end - start) + src.slice(end);
     return m;
+  };
+  /** Descarta el último fragmento: no era una fecha. */
+  const undo = () => {
+    spans.pop();
+    src = before.pop() ?? src;
   };
 
   let day: Date | null = null;
@@ -63,13 +73,16 @@ export function parseDate(text: string, now: Date = new Date()): Parsed | null {
   }
 
   // --- momentos del día (antes que «mañana» como día: «por la mañana» es una hora)
-  const tod = take(/(?:^|\s)(por la manana|de la manana|in the morning|a mediodia|al mediodia|at noon|esta tarde|this afternoon|por la tarde|in the afternoon|esta noche|tonight|por la noche)(?=\s|$|[.,;!?])/);
+  // «de la tarde/noche/madrugada» solo cuenta tras una hora: «el turno de la noche» no es una fecha.
+  const tod = take(/(?:^|\s)(por la manana|de la manana|in the morning|a mediodia|al mediodia|at noon|esta tarde|this afternoon|por la tarde|in the afternoon|esta noche|tonight|por la noche|(?<=\d\s*h?\s)de la (?:tarde|noche|madrugada))(?=\s|$|[.,;!?])/);
+  let half: "am" | "pm" | null = null; // mitad del día, para entender «las 8 de la mañana»
   if (tod) {
     const t = tod[1];
-    if (t.includes("manana") || t.includes("morning")) hours = 9;
-    else if (t.includes("dia") || t.includes("noon")) hours = 12;
-    else if (t.includes("tarde") || t.includes("afternoon")) hours = 18;
+    if (t.includes("manana") || t.includes("morning") || t.includes("madrugada")) { hours = 9; half = "am"; }
+    else if (t.includes("dia") || t.includes("noon")) hours = t.includes("after") ? 18 : 12;
+    else if (t.includes("tarde")) hours = 18;
     else hours = 21;
+    if (hours >= 18) half = "pm";
   }
 
   // --- días relativos
@@ -104,17 +117,17 @@ export function parseDate(text: string, now: Date = new Date()): Parsed | null {
     if (num) { d = +num[1]; m = +num[2] - 1; y = num[3] ? +num[3] : null; }
     else if (named && named[2] in MONTHS) { d = +named[1]; m = MONTHS[named[2]]; }
     else if (namedEn && namedEn[1] in MONTHS) { d = +namedEn[2]; m = MONTHS[namedEn[1]]; }
-    else if (named || namedEn) spans.pop(); // no era un mes: se descarta
+    else if (named || namedEn) undo(); // no era un mes: se descarta
     if (d !== null && m !== null && d >= 1 && d <= 31 && m >= 0 && m <= 11) {
       if (y !== null && y < 100) y += 2000;
       let candidate = new Date(y ?? now.getFullYear(), m, d);
       if (y === null && candidate < startOfDay(now)) candidate = new Date(now.getFullYear() + 1, m, d);
       if (candidate.getDate() === d) day = candidate; // descarta 31/02, etc.
-    } else if (num) spans.pop();
+    } else if (num) undo();
   }
 
-  // --- horas: «a las 9», «at 3pm», «18:30», «9am»
-  if (hours === null && !exact) {
+  // --- horas: «a las 9», «at 3pm», «18:30», «9am». La hora escrita manda sobre «por la mañana».
+  if (!exact) {
     const t =
       take(/(?:^|\s)(?:a\s+las?|at|@)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm|h)?(?=\s|$|[.,;!?])/) ??
       take(/(?:^|\s)(\d{1,2}):(\d{2})\s*(am|pm|h)?(?=\s|$|[.,;!?])/) ??
@@ -126,10 +139,13 @@ export function parseDate(text: string, now: Date = new Date()): Parsed | null {
       const min = hasMinutes ? parseInt(t[2], 10) : 0;
       if (suffix === "pm" && h < 12) h += 12;
       if (suffix === "am" && h === 12) h = 0;
-      // «a las 3» sin am/pm: lo normal es por la tarde
-      if (!suffix && !hasMinutes && h >= 1 && h <= 7) h += 12;
+      if (suffix !== "am" && suffix !== "pm") {
+        if (half === "pm" && h >= 1 && h < 12) h += 12;
+        // «a las 3» sin am/pm: lo normal es por la tarde
+        else if (half !== "am" && !suffix && !hasMinutes && h >= 1 && h <= 7) h += 12;
+      }
       if (h <= 23 && min <= 59) { hours = h; minutes = min; }
-      else spans.pop();
+      else undo();
     }
   }
 
