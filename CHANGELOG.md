@@ -2,6 +2,15 @@
 
 Todos los cambios relevantes de NowNotes (antes «Apunta») se documentan aquí. El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [versionado semántico](https://semver.org/lang/es/).
 
+## [Sin publicar]
+
+### Corregido
+- **«Reunión a las 8 de la mañana» se guarda a las 8:00.** Antes ganaba «de la mañana» y quedaba a las 9:00. También entiende «a las 8 de la noche» y «esta noche a las 9».
+- **El título ya no pierde letras** al escribir la fecha seguida de una coma: «llamar a Pepe por la mañana, comprar pan» quedaba como «llamar a Pepe prar pan».
+- **Marcar como hecha una tarea que se repite, después de que suene su aviso, ya no se salta una repetición**, tampoco si la pospusiste.
+- **Un aviso que se repite ya no suena dos veces** si tenías la nota abierta en el editor cuando sonó y luego seguiste escribiendo.
+- La copia diaria se escribe con un nombre provisional: si se corta la luz a medias, no queda una copia rota dada por buena.
+
 ## [2.2.1] - 2026-12-21
 
 Incluye también todos los cambios de 2.2.0.
