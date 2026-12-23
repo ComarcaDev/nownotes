@@ -106,7 +106,16 @@ pub fn empty_trash(app: AppHandle, state: State<AppState>) -> Res<usize> {
 
 #[tauri::command]
 pub fn toggle_done(app: AppHandle, state: State<AppState>, id: i64) -> Res<Item> {
-    mutate(&app, &state, |c| db::toggle_done(c, id, db::now_ms()))
+    let alerted = state.alerts().contains(&id);
+    let item = mutate(&app, &state, |c| {
+        db::toggle_done(c, id, db::now_ms(), alerted)
+    })?;
+    if alerted {
+        // Ya está atendida: que la ventana de avisos no la siga mostrando.
+        state.drop_alert(id);
+        changed(&app);
+    }
+    Ok(item)
 }
 
 #[tauri::command]
